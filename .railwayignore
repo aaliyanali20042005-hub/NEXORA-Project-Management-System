@@ -1,0 +1,13 @@
+.git
+.data
+.data-*
+.env
+.env.*
+.railway-tools
+.review-password
+.review-smoke
+node_modules
+dist
+screenshots
+*.log
+*.pdf

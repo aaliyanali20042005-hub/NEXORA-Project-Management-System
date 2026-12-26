@@ -1,0 +1,83 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {openDatabase} from '../server/db.js';
+import {createApp} from '../server/app.js';
+test('workspace isolation, roles, records, uploads, timers, and sessions',async()=>{
+ const db=await openDatabase('memory://');
+ const server=createApp(db,{origin:'http://localhost:5180'}).listen(0,'127.0.0.1');
+ await new Promise(resolve=>server.once('listening',resolve));
+ const base='http://127.0.0.1:'+server.address().port+'/api';
+ function client(){
+   let cookie='';
+   return async (path,method='GET',body,expected=200)=>{
+     const response=await fetch(base+path,{method,headers:{Cookie:cookie,'Content-Type':'application/json'},body:body===undefined?undefined:JSON.stringify(body)});
+     if(response.headers.has('set-cookie'))cookie=response.headers.get('set-cookie').split(';')[0];
+     const result=await response.json();
+     assert.equal(response.status,expected,path+' '+JSON.stringify(result));return result;
+   };
+ }
+ const owner=client(), outsider=client(), anonymous=client();
+ const pass='TestPassword123';
+ try{
+   await anonymous('/workspaces','GET',undefined,401);
+   await owner('/auth/register','POST',{name:'Owner',email:'owner@example.test',password:pass,confirm:pass},201);
+   const u=await outsider('/auth/register','POST',{name:'Viewer',email:'viewer@example.test',password:pass,confirm:pass},201);
+   assert.equal(u.platform_admin,false);
+   await anonymous('/auth/register','POST',{name:'Repeat',email:'owner@example.test',password:pass,confirm:pass},409);
+   await anonymous('/auth/login','POST',{email:'owner@example.test',password:'wrong'},401);
+   const w=await owner('/workspaces','POST',{name:'Delivery'},201),scope='/workspaces/'+w.id;
+   const other=await owner('/workspaces','POST',{name:'Other'},201);
+   await outsider(scope+'/dashboard','GET',undefined,403);
+   const p=await owner(scope+'/records','POST',{kind:'project',body:{title:'Portal',status:'Active'}},201);
+   await owner('/workspaces/'+other.id+'/records','POST',{kind:'task',parent:p.id,body:{title:'Wrong workspace'}},404);
+   const t=await owner(scope+'/records','POST',{kind:'task',parent:p.id,body:{title:'Draft',status:'To Do'}},201);
+   const dependency=await owner(scope+'/records','POST',{kind:'task',parent:p.id,body:{title:'Review',status:'To Do'}},201);
+   const planned=await owner(scope+'/records/'+t.id,'PATCH',{body:{subtasks:['Write briefing'],dependencies:[dependency.id]}});
+   assert.deepEqual(planned.body.subtasks,['Write briefing']);
+   assert.deepEqual(planned.body.dependencies,[dependency.id]);
+   await owner(scope+'/records/'+dependency.id,'PATCH',{body:{dependencies:[t.id]}},400);
+   await outsider(scope+'/records/bulk','POST',{ids:[t.id],action:'archive'},403);
+   const foreign=await owner('/workspaces/'+other.id+'/records','POST',{kind:'project',body:{title:'Unrelated'}},201);
+   await owner(scope+'/records/bulk','POST',{ids:[t.id,foreign.id],action:'archive'},404);
+   assert.equal((await owner(scope+'/records/'+t.id)).archived,false);
+   assert.equal((await owner(scope+'/records/bulk','POST',{ids:[dependency.id],action:'complete'})).count,1);
+   assert.equal((await owner(scope+'/records/'+dependency.id)).body.status,'Completed');
+   await owner(scope+'/records/bulk','POST',{ids:[dependency.id],action:'archive'});
+   assert.equal((await owner(scope+'/records?mode=archive&sort=title')).items[0].id,dependency.id);
+   await owner(scope+'/records/bulk','POST',{ids:[dependency.id],action:'restore'});
+   assert.equal((await owner(scope+'/records?kind=task&limit=10&search=Draft')).total,1);
+   const invite=await owner(scope+'/invitations','POST',{email:u.email,role:'viewer'},201);
+   await outsider('/invitations/accept','POST',{code:invite.code});
+   await outsider(scope+'/records/'+t.id,'PATCH',{body:{status:'Completed'}},403);
+   await owner(scope+'/members/'+u.id,'PATCH',{role:'member'});
+   await owner(scope+'/records/'+t.id,'PATCH',{body:{assignee:u.id}});
+   await outsider(scope+'/records/'+t.id,'PATCH',{body:{priority:'Urgent'}},400);
+   const edited=await outsider(scope+'/records/'+t.id,'PATCH',{body:{status:'Completed',position:12}});
+   assert.equal(edited.body.status,'Completed');
+   assert.equal((await outsider(scope+'/notifications')).length,1);
+   await owner(scope+'/records/'+t.id+'/action','POST',{action:'trash'});
+   assert.equal((await owner(scope+'/records?mode=trash')).total,1);
+   await owner(scope+'/records/'+t.id+'/action','POST',{action:'restore'});
+   assert.equal((await owner(scope+'/records?assignee='+u.id)).total,1);
+   const currentOwner=await owner('/auth/me');
+   await owner(scope+'/members/'+u.id,'DELETE',{replacement:currentOwner.id});
+   assert.equal((await owner(scope+'/records/'+t.id)).body.assignee,currentOwner.id);
+   await outsider(scope+'/dashboard','GET',undefined,403);
+   const file=await owner(scope+'/records','POST',{kind:'file',parent:p.id,body:{title:'Notes.txt',mime:'text/plain',data:'SGVsbG8='}},201);
+   assert.equal((await fetch(base+scope+'/files/'+file.id)).status,401);
+   assert.equal((await owner(scope+'/records?kind=file')).items[0].body.data,undefined);
+   const time=await owner(scope+'/records','POST',{kind:'time',parent:t.id,body:{title:'Track',running:true}},201);
+   await owner(scope+'/records','POST',{kind:'time',body:{title:'Overlap',running:true}},409);
+   await owner(scope+'/records/'+time.id+'/action','POST',{action:'pause'});
+   await owner(scope+'/records/'+time.id+'/action','POST',{action:'resume'});
+   assert.equal((await owner(scope+'/records/'+time.id+'/action','POST',{action:'stop'})).body.finished,true);
+   const payment=await owner(scope+'/records','POST',{kind:'payment',body:{plan:'Professional Demo',status:'Succeeded'}},201);
+   assert.equal(payment.body.amount,1900);
+   await outsider(scope+'/records/'+payment.id,'GET',undefined,403);
+   await owner('/auth/logout','POST');
+   await owner('/auth/me','GET',undefined,401);
+   await owner('/auth/login','POST',{email:'owner@example.test',password:pass});
+   assert.equal((await owner(scope+'/dashboard')).records.some(r=>r.id===t.id),true);
+ }finally{await new Promise(resolve=>server.close(resolve));await db.close();}
+});
+

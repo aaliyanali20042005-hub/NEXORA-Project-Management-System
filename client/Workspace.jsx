@@ -1,0 +1,72 @@
+import React,{useState,useEffect,useRef} from 'react';
+import {Plus,ChevronLeft,ChevronRight,Search} from 'lucide-react';
+import {api,date,states,priorities,dataUrl} from './api.js';
+import {Form,defaults,recordFields} from './Forms.jsx';
+import TaskPlanning from './TaskPlanning.jsx';
+
+export function RecordList({base,kind,mode='active',owner,refresh,open,create,empty,parent,canBulk,onChange}){
+ const [query,setQuery]=useState(''),[term,setTerm]=useState(''),[status,setStatus]=useState(''),[priority,setPriority]=useState(''),[page,setPage]=useState(1),[limit,setLimit]=useState(10),[result,setResult]=useState(null),[error,setError]=useState('');
+ const [sort,setSort]=useState('recent'),[marked,setMarked]=useState([]),[bulkError,setBulkError]=useState(''),[busy,setBusy]=useState(false);
+ const selectable=canBulk&&(['project','task','milestone'].includes(kind)||['archive','trash'].includes(mode));
+ const selected=marked.filter(id=>result?.items.some(item=>item.id===id));
+ async function bulk(action){
+  if(action==='trash'&&!confirm('Move selected records to Trash?'))return;
+  setBusy(true);setBulkError('');
+  try{await api(base+'/records/bulk','POST',{ids:selected,action});setMarked([]);setPage(1);onChange();}
+  catch(e){setBulkError(e.message);}
+  finally{setBusy(false);}
+ }
+ useEffect(()=>{const timer=setTimeout(()=>{setTerm(query);setPage(1);},220);return()=>clearTimeout(timer);},[query]);
+ useEffect(()=>{
+  let current=true;
+  const params=new URLSearchParams({mode,search:term,status,priority,page,limit,sort,...(kind&&{kind}),...(parent&&{parent}),...(owner&&{assignee:owner})});
+  api(base+'/records?'+params).then(x=>{if(current){setResult(x);setError('');setMarked([]);if(page>1&&!x.items.length)setPage(Math.max(1,Math.ceil(x.total/limit)));}}).catch(e=>{if(current)setError(e.message);});
+  return()=>{current=false;};
+ },[base,kind,mode,term,status,priority,page,limit,refresh,parent,owner,sort]);
+ const statuses=kind==='project'?['Planning','Active','On Hold','Completed','Cancelled']:kind==='task'?states:[];
+ return <section className="panel"><div className="filters actions"><label className="search"><Search size={17}/><input aria-label="Filter records" placeholder="Search records" value={query} onChange={e=>setQuery(e.target.value)}/></label>{statuses.length>0&&<><select aria-label="Status" value={status} onChange={e=>{setStatus(e.target.value);setPage(1);}}><option value="">All statuses</option>{statuses.map(s=><option key={s}>{s}</option>)}</select><select aria-label="Priority" value={priority} onChange={e=>{setPriority(e.target.value);setPage(1);}}><option value="">All priorities</option>{priorities.map(s=><option key={s}>{s}</option>)}</select></>}{create&&<button className="primary" onClick={create}><Plus size={16}/> Create</button>}</div>
+ <div className="actions record-controls"><label>Sort <select aria-label="Sort records" value={sort} onChange={e=>{setSort(e.target.value);setPage(1);}}><option value="recent">Recently created</option><option value="title">Name A–Z</option><option value="due">Due date</option></select></label>{(query||status||priority||sort!=='recent')&&<button onClick={()=>{setQuery('');setTerm('');setStatus('');setPriority('');setSort('recent');setPage(1);}}>Clear filters</button>}</div>
+ {selected.length>0&&<div className="actions bulk-tools"><span>{selected.length} selected</span>{mode==='archive'||mode==='trash'?<button disabled={busy} onClick={()=>bulk('restore')}>Restore selected</button>:<>{kind==='task'&&<button disabled={busy} onClick={()=>bulk('complete')}>Complete selected</button>}<button disabled={busy} onClick={()=>bulk('archive')}>Archive selected</button><button className="danger" disabled={busy} onClick={()=>bulk('trash')}>Move selected to trash</button></>}</div>}
+ {bulkError&&<p role="alert" className="error">{bulkError}</p>}
+ {error?<p className="error" role="alert">{error}</p>:!result?<p role="status">Loading records…</p>:!result.items.length?empty:<><div className="table-wrap"><table><thead><tr>{selectable&&<th scope="col">Select</th>}<th>Name</th><th>Type</th><th>Status</th><th>Due / Created</th><th>Details</th></tr></thead><tbody>{result.items.map(r=><tr key={r.id}>{selectable&&<td>{['project','task','milestone'].includes(r.kind)&&<input type="checkbox" aria-label={'Select '+r.body.title} checked={selected.includes(r.id)} onChange={e=>setMarked(old=>e.target.checked?[...old,r.id]:old.filter(id=>id!==r.id))}/>}</td>}<td><button className="text-button" onClick={()=>open(r)}>{r.body.title}</button></td><td>{r.kind}</td><td>{r.body.status|| (r.body.running?'Running':'—')}</td><td>{date(r.body.due||r.created)}</td><td>{r.kind==='time'?r.body.minutes.toFixed(1)+' min':r.kind==='payment'?'PKR '+r.body.amount:r.kind==='file'?r.body.mime:r.body.priority||'—'}</td></tr>)}</tbody></table></div><div className="pager"><span>{result.total} records</span><div className="actions"><select aria-label="Rows per page" value={limit} onChange={e=>{setLimit(Number(e.target.value));setPage(1);}}>{[10,25,50,100].map(n=><option key={n}>{n}</option>)}</select><button aria-label="Previous page" disabled={page===1} onClick={()=>setPage(page-1)}><ChevronLeft size={17}/></button><span>Page {page}</span><button aria-label="Next page" disabled={page*limit>=result.total} onClick={()=>setPage(page+1)}><ChevronRight size={17}/></button></div></div></>}</section>;
+}
+export function RecordDialog({record,kind,base,records,members,parent,role,user,save,action,create,close,toast,open,empty}){
+ const [tab,setTab]=useState(record?'Overview':'Edit'),[relation,setRelation]=useState(parent||''),[file,setFile]=useState(null),[fileError,setFileError]=useState(''),[uploading,busy]=useState(false);
+ const manage=['admin','manager'].includes(role),write=role!=='viewer';
+ const parents=records.filter(r=>r.kind==='project'||(['file','time','comment'].includes(kind)&&r.kind==='task'));
+ const canEdit=record&&(manage||record.kind==='comment'&&record.owner_id===user.id)&&!['time','payment','file'].includes(kind)&&!record.deleted&&!record.archived;
+ const change=async(actionName)=>{
+  if(actionName==='trash'&&!confirm('Move this record to Trash?'))return;
+  try{await action(record,actionName);toast('Record updated.');close();}catch(error){toast(error.message,true);}
+ };
+ const form=<Form fields={recordFields(kind,members)} initial={{...defaults[kind],...record?.body}} onSave={body=>save(kind,body,relation,record)} label={record?'Save changes':'Create '+kind}/>;
+ const related=record&&records.filter(r=>r.parent_id===record.id);
+ const checks=record?.body.checklist||[];
+ async function upload(){
+  setFileError('');busy(true);
+  try{
+    if(!file||!relation)throw Error('Choose a parent record and a file.');
+    const url=await dataUrl(file);
+    await save('file',{title:file.name,mime:file.type,data:url.split(',')[1]},relation);
+  }catch(error){setFileError(error.message);}finally{busy(false);}
+ }
+ return <div>{!record&&kind!=='project'&&kind!=='payment'&&<label className="parent-field">Related project or task<select value={relation} onChange={e=>setRelation(e.target.value)}><option value="">{kind==='time'?'No related record':'Select a project or task'}</option>{parents.map(r=><option value={r.id} key={r.id}>{r.body.title}</option>)}</select></label>}
+ {record&&<div className="tabs">{['Overview',...(canEdit?['Edit']:[]),...(['project','task'].includes(kind)&&!record.deleted&&!record.archived?['Related']:[])].map(t=><button className={t===tab?'selected':''} onClick={()=>setTab(t)} key={t}>{t}</button>)}</div>}
+ {(!record||tab==='Edit')&&(kind==='file'?<div className="form"><label className="upload" onDragOver={e=>e.preventDefault()} onDrop={e=>{e.preventDefault();setFile(e.dataTransfer.files[0]);}}>Drop or choose a file (2 MB max)<input type="file" accept=".png,.jpg,.jpeg,.webp,.pdf,.txt,.docx,.xlsx" onChange={e=>setFile(e.target.files[0])}/>{file&&<strong>{file.name}</strong>}</label>{fileError&&<p className="error">{fileError}</p>}<button className="primary" disabled={uploading} onClick={upload}>{uploading?'Uploading…':'Upload file'}</button></div>:form)}
+ {record&&tab==='Overview'&&<div className="record-detail">{record.body.cover&&<img className="cover" src={record.body.cover} alt="Project cover"/>}<p>{record.body.description||'No description provided.'}</p><dl>{[['Status',record.body.status],['Priority',record.body.priority],['Start',date(record.body.start)],['Due',date(record.body.due)],['Tags',record.body.labels],['Reference',record.body.reference]].filter(([,v])=>v).map(([k,v])=><div key={k}><dt>{k}</dt><dd>{v}</dd></div>)}</dl>
+ {kind==='project'&&<p>{related.filter(r=>r.kind==='task'&&r.body.status==='Completed').length} of {related.filter(r=>r.kind==='task').length} tasks completed · {record.body.status==='Completed'?'Completed':record.body.due&&record.body.due<new Date().toISOString().slice(0,10)?'Delayed':related.some(r=>r.kind==='task'&&(r.body.status==='Blocked'||r.body.status!=='Completed'&&r.body.due&&r.body.due<new Date().toISOString().slice(0,10)))?'At Risk':'On Track'}</p>}
+ {kind==='file'&&<a className="button" href={base+'/files/'+record.id}>Download file</a>}
+ {kind==='payment'&&<a className="button" download={'invoice-'+record.body.reference+'.txt'} href={'data:text/plain;charset=utf-8,'+encodeURIComponent('NEXORA mock invoice\n'+record.body.reference+'\n'+record.body.title+'\nPKR '+record.body.amount+'\n'+record.body.status+'\nNo real money was charged.')}>Download mock invoice</a>}
+ {kind==='time'&&record.owner_id===user.id&&!record.body.finished&&<div className="actions"><button onClick={()=>change(record.body.running?'pause':'resume')}>{record.body.running?'Pause':'Resume'}</button><button onClick={()=>change('stop')}>Stop</button></div>}
+ {kind==='task'&&!record.deleted&&!record.archived&&<><h3>Checklist</h3>{checks.map((item,i)=><label className="check" key={i}><input type="checkbox" checked={item.done} disabled={!manage&&record.body.assignee!==user.id} onChange={async e=>{try{await api(base+'/records/'+record.id,'PATCH',{body:{checklist:checks.map((x,j)=>j===i?{...x,done:e.target.checked}:x)}});open({...record,body:{...record.body,checklist:checks.map((x,j)=>j===i?{...x,done:e.target.checked}:x)}});}catch(err){toast(err.message,true);}}}/>{item.title}</label>)}{manage&&<Form key={checks.length} fields={[[ 'title','Checklist item']]} label="Add checklist item" onSave={async value=>{const updated=await api(base+'/records/'+record.id,'PATCH',{body:{checklist:[...checks,{title:value.title,done:false}]}});open(updated);}}/>}</>}
+ {kind==='task'&&!record.deleted&&!record.archived&&<TaskPlanning record={record} records={records} base={base} onUpdate={open} editable={manage}/>} <div className="actions record-tools">{kind==='project'&&!record.deleted&&<button onClick={()=>change('favorite')}>{record.favorite?'Remove favorite':'Toggle favorite'}</button>}{(manage||write&&record.owner_id===user.id&&['comment','file','time'].includes(kind))&&kind!=='payment'&&<>
+ {record.archived||record.deleted?<button onClick={()=>change('restore')}>Restore</button>:<>{manage&&['project','task'].includes(kind)&&<><button onClick={()=>change('duplicate')}>Duplicate</button><button onClick={()=>change('archive')}>Archive</button></>}<button className="danger" onClick={()=>change('trash')}>Move to trash</button></>}</>}</div></div>}
+ {record&&tab==='Related'&&<><div className="actions record-controls">{manage&&kind==='project'&&<><button onClick={()=>create('task',record.id)}>Add task</button><button onClick={()=>create('milestone',record.id)}>Add milestone</button></>}{write&&<><button onClick={()=>create('file',record.id)}>Attach file</button><button onClick={()=>create('time',record.id)}>Log time</button></>}</div><RecordList key={record.id} base={base} parent={record.id} refresh={records.length} open={open} empty={empty}/>{write&&<Form fields={recordFields('comment',members)} label="Post comment" onSave={body=>save('comment',{title:'Discussion',...body},record.id)}/>}</>}
+ </div>;
+}
+export function Team({base,members,role,user,refresh,toast}){
+ const [invite,setInvite]=useState(''),[outbox,setOutbox]=useState(null),[replacement,setReplacement]=useState({});
+ async function update(path,method,body){try{await api(base+path,method,body);refresh();}catch(err){toast(err.message,true);}}
+ return <><section className="panel"><h2>Members</h2><div className="table-wrap"><table><thead><tr><th>Name</th><th>Email</th><th>Role</th><th>Tasks</th><th>Actions</th></tr></thead><tbody>{members.map(m=><tr key={m.id}><td>{m.name}</td><td>{m.email}</td><td>{role==='admin'&&m.id!==user.id?<select aria-label={'Role for '+m.name} value={m.role} onChange={e=>update('/members/'+m.id,'PATCH',{role:e.target.value})}>{['admin','manager','member','viewer'].map(r=><option key={r}>{r}</option>)}</select>:m.role}</td><td>{m.tasks}</td><td>{role==='admin'&&m.id!==user.id&&<div className="actions"><select aria-label={'Reassign tasks for '+m.name} value={replacement[m.id]||''} onChange={e=>setReplacement(old=>({...old,[m.id]:e.target.value}))}><option value="">Leave tasks unassigned</option>{members.filter(person=>person.id!==m.id&&person.role!=='viewer').map(person=><option key={person.id} value={person.id}>{person.name}</option>)}</select><button className="danger" onClick={()=>{if(confirm('Remove this member and apply the selected task reassignment?'))update('/members/'+m.id,'DELETE',replacement[m.id]?{replacement:replacement[m.id]}:{});}}>Remove</button></div>}</td></tr>)}</tbody></table></div></section>{role==='admin'&&<section className="panel"><h2>Invite a teammate</h2><Form fields={[[ 'email','Email','email'],['role','Role','select',['manager','member','viewer']]]} initial={{role:'member'}} label="Generate invitation" onSave={async v=>{const data=await api(base+'/invitations','POST',v);setInvite(data.code);}}/>{invite&&<p className="invitation">Share this code with the recipient. It expires after three days.<input aria-label="Invitation code" readOnly value={invite}/></p>}<button onClick={async()=>{try{setOutbox(await api(base+'/outbox'));}catch(e){toast(e.message,true);}}}>View email outbox</button>{outbox?.map(item=><details key={item.id}><summary>{item.subject} · {item.recipient} · unsent</summary><p>{item.body}</p><a href={'mailto:'+item.recipient+'?subject='+encodeURIComponent(item.subject)+'&body='+encodeURIComponent(item.body)}>Open email draft</a></details>)}</section>}</>;
+}
+

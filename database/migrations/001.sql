@@ -1,0 +1,14 @@
+CREATE TABLE IF NOT EXISTS users(id uuid PRIMARY KEY,name text NOT NULL,email text NOT NULL UNIQUE,password text NOT NULL,active boolean NOT NULL DEFAULT true,platform_admin boolean NOT NULL DEFAULT false,avatar text NOT NULL DEFAULT '');
+CREATE TABLE IF NOT EXISTS sessions(token text PRIMARY KEY,user_id uuid NOT NULL REFERENCES users ON DELETE CASCADE,expires timestamptz NOT NULL);
+CREATE TABLE IF NOT EXISTS workspaces(id uuid PRIMARY KEY,name text NOT NULL,description text NOT NULL DEFAULT '',logo text NOT NULL DEFAULT '');
+CREATE TABLE IF NOT EXISTS members(workspace_id uuid REFERENCES workspaces ON DELETE CASCADE,user_id uuid REFERENCES users ON DELETE CASCADE,role text NOT NULL CHECK(role IN ('admin','manager','member','viewer')),PRIMARY KEY(workspace_id,user_id));
+CREATE TABLE IF NOT EXISTS invitations(token text PRIMARY KEY,workspace_id uuid REFERENCES workspaces ON DELETE CASCADE,email text NOT NULL,role text NOT NULL,expires timestamptz NOT NULL);
+CREATE TABLE IF NOT EXISTS records(id uuid PRIMARY KEY,workspace_id uuid NOT NULL REFERENCES workspaces ON DELETE CASCADE,kind text NOT NULL,parent_id uuid REFERENCES records ON DELETE CASCADE,owner_id uuid REFERENCES users,body jsonb NOT NULL,archived boolean NOT NULL DEFAULT false,deleted boolean NOT NULL DEFAULT false,created timestamptz NOT NULL DEFAULT now(),updated timestamptz NOT NULL DEFAULT now());
+CREATE INDEX IF NOT EXISTS records_scope ON records(workspace_id,kind,deleted,archived,created);
+CREATE INDEX IF NOT EXISTS records_parent ON records(parent_id);
+CREATE TABLE IF NOT EXISTS favorites(user_id uuid REFERENCES users ON DELETE CASCADE,record_id uuid REFERENCES records ON DELETE CASCADE,PRIMARY KEY(user_id,record_id));
+CREATE TABLE IF NOT EXISTS activity(id uuid PRIMARY KEY,workspace_id uuid REFERENCES workspaces ON DELETE CASCADE,user_id uuid REFERENCES users,description text NOT NULL,created timestamptz NOT NULL DEFAULT now());
+CREATE TABLE IF NOT EXISTS notifications(id uuid PRIMARY KEY,user_id uuid REFERENCES users ON DELETE CASCADE,workspace_id uuid REFERENCES workspaces ON DELETE CASCADE,message text NOT NULL,read boolean NOT NULL DEFAULT false,created timestamptz NOT NULL DEFAULT now());
+CREATE TABLE IF NOT EXISTS recovery(token text PRIMARY KEY,user_id uuid REFERENCES users ON DELETE CASCADE,expires timestamptz NOT NULL);
+CREATE TABLE IF NOT EXISTS outbox(id uuid PRIMARY KEY,workspace_id uuid REFERENCES workspaces ON DELETE CASCADE,recipient text NOT NULL,subject text NOT NULL,body text NOT NULL,created timestamptz NOT NULL DEFAULT now());
+CREATE UNIQUE INDEX IF NOT EXISTS one_running_timer ON records(owner_id) WHERE kind='time' AND NOT deleted AND (body->>'running')='true';

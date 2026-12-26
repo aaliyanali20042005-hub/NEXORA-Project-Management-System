@@ -1,0 +1,13 @@
+**
+!package*.json
+!index.html
+!vite.config.js
+!client/
+!client/**
+!public/
+!public/**
+!server/
+!server/**
+!database/
+!database/**
+server/.env
